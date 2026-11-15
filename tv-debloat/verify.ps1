@@ -5,47 +5,87 @@
 .EXAMPLE
   .\verify.ps1 -Tag tarea1
   .\verify.ps1 -Tag final -LaunchApps   # además abre cada app del usuario
+  .\verify.ps1 -Tag tarea1 -RunDir runs\mi-tv-20261115
 #>
 param(
     [Parameter(Mandatory)][string]$Tag,
-    [string]$Serial = '{{YOUR_TV_IP}}:{{PUERTO_TV}}',
+    [string]$Serial = '',
+    [string]$ConfigPath = '',
+    [string]$RunDir = '',
     [switch]$LaunchApps
 )
-$userApps = 'com.google.android.youtube.tv', 'com.amazon.amazonvideo.livingroom', 'com.crunchyroll.crunchyroid', 'com.stremio.one', 'me.efesser.flauncher'
+
+$commonPath = Join-Path $PSScriptRoot 'lib\common.ps1'
+if (-not (Test-Path $commonPath)) {
+    $commonPath = Join-Path (Get-Location) 'tv-debloat\lib\common.ps1'
+}
+. $commonPath
+
+$config = Get-TvConfig -ConfigPath $ConfigPath -RunDir $RunDir
+$runDirResolved = Get-RunDir -Config $config -RunDir $RunDir -ConfigPath $ConfigPath -CreateDirectory
+$tvSerial = Get-TvSerial -Config $config -Serial $Serial
+
+$userApps = if ($config.KeepApps) { $config.KeepApps } else { @() }
+$launcherCandidates = if ($config.LauncherCandidates) { $config.LauncherCandidates } else { @() }
+
 $fail = 0
-function Check([bool]$ok, [string]$msg) { if ($ok) { Write-Host "OK     $msg" -ForegroundColor Green } else { Write-Host "FALLO  $msg" -ForegroundColor Red; $script:fail++ } }
-function Resumed { ((adb -s $Serial shell "dumpsys activity activities | grep -m1 mResumedActivity") -replace '.*u0 (\S+).*', '$1').Trim() }
+function Check([bool]$ok, [string]$msg) {
+    if ($ok) {
+        Write-Host "OK     $msg" -ForegroundColor Green
+    } else {
+        Write-Host "FALLO  $msg" -ForegroundColor Red
+        $script:fail++
+    }
+}
 
-$state = (adb -s $Serial get-state).Trim()
-Check ($state -eq 'device') "adb: $Serial en estado '$state'"
+function Resumed {
+    $out = (Invoke-TvAdb -AdbArgs @('shell', "dumpsys activity activities | grep -m1 mResumedActivity") -Serial $tvSerial).StdOut
+    ($out -replace '.*u0 (\S+).*', '$1').Trim()
+}
 
-adb -s $Serial shell input keyevent KEYCODE_HOME | Out-Null; Start-Sleep 4
+$state = (Invoke-TvAdb -AdbArgs @('get-state') -Serial $tvSerial).StdOut.Trim()
+Check ($state -eq 'device') "adb: $tvSerial en estado '$state'"
+
+Invoke-TvAdb -AdbArgs @('shell', 'input', 'keyevent', 'KEYCODE_HOME') -Serial $tvSerial | Out-Null
+Start-Sleep 4
 $homeAct = Resumed
-$expectedHome = ((adb -s $Serial shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME) | Select-Object -Last 1).Trim()
+$expectedHome = ((Invoke-TvAdb -AdbArgs @('shell', 'cmd', 'package', 'resolve-activity', '--brief', '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.HOME') -Serial $tvSerial).StdOut -split "`r?`n" | Select-Object -Last 1).Trim()
 Check ($homeAct -eq $expectedHome) "Inicio abre '$homeAct' (inicio predeterminado: '$expectedHome')"
 
-$shot = Join-Path $PSScriptRoot "screenshots\$Tag-inicio.png"
-adb -s $Serial shell screencap -p /sdcard/verify_tmp.png | Out-Null
-adb -s $Serial pull /sdcard/verify_tmp.png $shot 2>$null | Out-Null
-adb -s $Serial shell rm -f /sdcard/verify_tmp.png | Out-Null
+$screenDir = Join-Path $runDirResolved 'screenshots'
+if (-not (Test-Path $screenDir)) { New-Item -ItemType Directory -Force $screenDir | Out-Null }
+$shot = Join-Path $screenDir "$Tag-inicio.png"
+
+Invoke-TvAdb -AdbArgs @('shell', 'screencap', '-p', '/sdcard/verify_tmp.png') -Serial $tvSerial | Out-Null
+Invoke-TvAdb -AdbArgs @('pull', '/sdcard/verify_tmp.png', $shot) -Serial $tvSerial | Out-Null
+Invoke-TvAdb -AdbArgs @('shell', 'rm', '-f', '/sdcard/verify_tmp.png') -Serial $tvSerial | Out-Null
 $size = if (Test-Path $shot) { (Get-Item $shot).Length } else { 0 }
 Check ($size -gt 1000) "captura $shot ($size bytes)"
 
-adb -s $Serial shell am start -a android.settings.SETTINGS | Out-Null; Start-Sleep 4
+Invoke-TvAdb -AdbArgs @('shell', 'am', 'start', '-a', 'android.settings.SETTINGS') -Serial $tvSerial | Out-Null
+Start-Sleep 4
 $set = Resumed
 Check ($set -like 'com.android.tv.settings/*') "Ajustes se abre ('$set')"
-adb -s $Serial shell input keyevent KEYCODE_HOME | Out-Null; Start-Sleep 2
+Invoke-TvAdb -AdbArgs @('shell', 'input', 'keyevent', 'KEYCODE_HOME') -Serial $tvSerial | Out-Null
+Start-Sleep 2
 
-$installed = (adb -s $Serial shell pm list packages) -replace '^package:', ''
-$disabled = (adb -s $Serial shell pm list packages -d) -replace '^package:', ''
+$installed = ((Invoke-TvAdb -AdbArgs @('shell', 'pm', 'list', 'packages') -Serial $tvSerial).StdOut -split "`r?`n") -replace '^package:', ''
+$disabled = ((Invoke-TvAdb -AdbArgs @('shell', 'pm', 'list', 'packages', '-d') -Serial $tvSerial).StdOut -split "`r?`n") -replace '^package:', ''
+
 foreach ($a in $userApps) {
     Check (($installed -contains $a) -and ($disabled -notcontains $a)) "$a instalada y habilitada"
-    if ($LaunchApps -and $a -ne 'me.efesser.flauncher') {
-        adb -s $Serial shell monkey -p $a -c android.intent.category.LEANBACK_LAUNCHER 1 2>$null | Out-Null; Start-Sleep 8
+    if ($LaunchApps -and ($launcherCandidates -notcontains $a)) {
+        Invoke-TvAdb -AdbArgs @('shell', 'monkey', '-p', $a, '-c', 'android.intent.category.LEANBACK_LAUNCHER', '1') -Serial $tvSerial | Out-Null
+        Start-Sleep 8
         $r = Resumed
         Check ($r -like "$a/*") "$a se abre ('$r')"
-        adb -s $Serial shell input keyevent KEYCODE_HOME | Out-Null; Start-Sleep 2
+        Invoke-TvAdb -AdbArgs @('shell', 'input', 'keyevent', 'KEYCODE_HOME') -Serial $tvSerial | Out-Null
+        Start-Sleep 2
     }
 }
-if ($fail) { Write-Host "Verificación '$Tag': $fail fallo(s)" -ForegroundColor Red; exit 1 }
+
+if ($fail) {
+    Write-Host "Verificación '$Tag': $fail fallo(s)" -ForegroundColor Red
+    exit 1
+}
 Write-Host "Verificación '$Tag': todo OK" -ForegroundColor Green

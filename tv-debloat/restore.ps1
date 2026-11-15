@@ -8,57 +8,112 @@
     original era 'null', es decir, no definido) SOLO si el valor actual sigue
     siendo el que aplicó este procedimiento. Si alguien lo cambió después, lo
     deja como está y avisa (usa -Force para restaurarlo igualmente).
-  - Ignora las filas con Status distinto de 'applied' (p. ej. 'reverted').
+  - Launcher (Kind=home): restaura la actividad de inicio original.
+  - Permisos (Kind=appops): restaura el modo de operación original de la app.
+  - Ignora las filas con Status distinto de 'applied'.
   - No elimina archivos, no desinstala nada y no restablece el televisor.
   - Se detiene ante el primer error. Con -ContinueOnError intenta el resto,
     muestra todos los errores y termina con código 1.
   - Con -WhatIf muestra lo que haría sin ejecutar nada.
+
+  Valores del campo 'Status' en changes.csv:
+  - applied: cambio activo que restore.ps1 revertirá.
+  - reverted: cambio que ya ha sido revertido con éxito.
+  - failed-no-effect: comando ejecutado que no tuvo efecto en el dispositivo (p. ej. set-home-activity con menor prioridad).
+  - uninstalled-by-user: paquete que el usuario desinstaló posteriormente de forma manual.
+  - reenabled-externally: paquete o ajuste reactivado por el sistema o una acción externa (p. ej. vinculación Bluetooth).
+  - no-revert-needed: cambio que no requiere reversión (p. ej. HOME cuando el valor anterior era el selector de actividades ResolverActivity).
+
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\restore.ps1 -WhatIf
-  powershell -ExecutionPolicy Bypass -File .\restore.ps1
+  powershell -ExecutionPolicy Bypass -File .\restore.ps1 -RunDir runs\mi-tv-20261115 -WhatIf
+  powershell -ExecutionPolicy Bypass -File .\restore.ps1 -RunDir runs\mi-tv-20261115
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    [string]$Serial = '{{YOUR_TV_IP}}:{{PUERTO_TV}}',
-    [string]$LedgerPath = '',   # por defecto, changes.csv junto a este script
+    [string]$Serial = '',
+    [string]$ConfigPath = '',
+    [string]$RunDir = '',
+    [string]$LedgerPath = '',
     [switch]$ContinueOnError,
     [switch]$Force
 )
 $ErrorActionPreference = 'Stop'
 
-$ledger = if ($LedgerPath) { $LedgerPath } else { Join-Path $PSScriptRoot 'changes.csv' }
+$commonPath = Join-Path $PSScriptRoot 'lib\common.ps1'
+if (-not (Test-Path $commonPath)) {
+    $commonPath = Join-Path (Get-Location) 'tv-debloat\lib\common.ps1'
+}
+. $commonPath
+
+$config = $null
+try {
+    $config = Get-TvConfig -ConfigPath $ConfigPath -RunDir $RunDir
+} catch {
+    # Si no hay config.psd1, continuamos si se especificaron LedgerPath o RunDir directamente
+}
+
+$runDirResolved = if ($RunDir) {
+    if ([IO.Path]::IsPathRooted($RunDir)) { $RunDir } else { (Join-Path (Get-Location) $RunDir) }
+} elseif ($config) {
+    Get-RunDir -Config $config -ConfigPath $ConfigPath
+} else {
+    $PSScriptRoot
+}
+
+$ledger = if ($LedgerPath) {
+    if ([IO.Path]::IsPathRooted($LedgerPath)) { $LedgerPath } else { (Join-Path (Get-Location) $LedgerPath) }
+} else {
+    Join-Path $runDirResolved 'changes.csv'
+}
+
 $logFile = Join-Path (Split-Path -Parent $ledger) 'restore-log.txt'
-$utf8 = New-Object System.Text.UTF8Encoding($false)
 $failures = New-Object System.Collections.Generic.List[string]
 
 function Write-Log([string]$Message, [string]$Color = 'Gray') {
     $line = '{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
-    [IO.File]::AppendAllText($logFile, $line + [Environment]::NewLine, $utf8)
+    Write-TvUtf8File -Path $logFile -Content ($line + [Environment]::NewLine) -Append -NoBom
     Write-Host $line -ForegroundColor $Color
 }
 
-function Invoke-AdbRaw([string[]]$AdbArgs) {
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = 'adb'
-    $psi.Arguments = ($AdbArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.StandardOutputEncoding = $utf8
-    $psi.StandardErrorEncoding = $utf8
-    $p = [Diagnostics.Process]::Start($psi)
-    $out = $p.StandardOutput.ReadToEndAsync()
-    $err = $p.StandardError.ReadToEndAsync()
-    $p.WaitForExit()
-    [pscustomobject]@{ ExitCode = $p.ExitCode; StdOut = $out.Result.Trim(); StdErr = $err.Result.Trim() }
+if (-not (Test-Path $ledger)) { Write-Host "No existe $ledger. No hay cambios que revertir."; exit 0 }
+$rows = @(Import-Csv $ledger | Where-Object { $_.Status -eq 'applied' })
+if ($rows.Count -eq 0) { Write-Host 'changes.csv no tiene cambios activos. Nada que revertir.'; exit 0 }
+
+# Determinar Serial
+$tvSerial = ''
+try {
+    $tvSerial = Get-TvSerial -Config $config -Serial $Serial
+} catch {
+    if ($Serial) { $tvSerial = $Serial }
 }
 
-function Invoke-Adb([string[]]$AdbArgs) {
-    $r = Invoke-AdbRaw (@('-s', $Serial) + $AdbArgs)
-    if ($r.ExitCode -ne 0 -or $r.StdErr -or $r.StdOut -match '^(Error|Exception)|Exception:') {
-        throw "adb $($AdbArgs -join ' ') falló (código $($r.ExitCode)): $($r.StdOut) $($r.StdErr)"
+$isWhatIf = $WhatIfPreference
+
+Write-Log "=== $(if ($isWhatIf) { 'Simulación (-WhatIf)' } else { 'Restauración' }) iniciada ($($rows.Count) cambio(s) registrados, dispositivo $($tvSerial)) ==="
+
+# Conexión: comprueba si el televisor responde
+$deviceOnline = $false
+if ($tvSerial) {
+    $stateCheck = (Invoke-TvAdbRaw @('-s', $tvSerial, 'get-state')).StdOut
+    if ($stateCheck -eq 'device') {
+        $deviceOnline = $true
+    } elseif (-not $isWhatIf) {
+        Invoke-TvAdbRaw @('connect', $tvSerial) | Out-Null
+        $stateCheck = (Invoke-TvAdbRaw @('-s', $tvSerial, 'get-state')).StdOut
+        if ($stateCheck -eq 'device') {
+            $deviceOnline = $true
+        }
     }
-    $r
+}
+
+if (-not $deviceOnline) {
+    if ($isWhatIf) {
+        Write-Log "AVISO: Dispositivo '$tvSerial' no conectado por ADB. Simulando acciones a partir de changes.csv." 'Yellow'
+    } else {
+        Write-Log "ERROR  El televisor $tvSerial no responde por ADB (estado: '$stateCheck')." 'Red'
+        exit 1
+    }
 }
 
 function Fail([string]$Message) {
@@ -68,20 +123,6 @@ function Fail([string]$Message) {
         Write-Log 'Restauración detenida por error. Corrige el problema y vuelve a ejecutar (es seguro repetirla).' 'Red'
         exit 1
     }
-}
-
-if (-not (Test-Path $ledger)) { Write-Host "No existe $ledger. No hay cambios que revertir."; exit 0 }
-$rows = @(Import-Csv $ledger | Where-Object { $_.Status -eq 'applied' })
-if ($rows.Count -eq 0) { Write-Host 'changes.csv no tiene cambios activos. Nada que revertir.'; exit 0 }
-
-Write-Log "=== Restauración iniciada ($($rows.Count) cambio(s) registrados, dispositivo $Serial) ==="
-
-# Conexión: intenta reconectar una vez si hace falta.
-$state = (Invoke-AdbRaw @('-s', $Serial, 'get-state')).StdOut
-if ($state -ne 'device') {
-    Invoke-AdbRaw @('connect', $Serial) | Out-Null
-    $state = (Invoke-AdbRaw @('-s', $Serial, 'get-state')).StdOut
-    if ($state -ne 'device') { Write-Log "ERROR  El televisor $Serial no responde por ADB (estado: '$state')." 'Red'; exit 1 }
 }
 
 # Si un mismo elemento se cambió varias veces: valor original = el de la primera fila,
@@ -96,15 +137,17 @@ foreach ($g in $groups) {
         switch ($first.Kind) {
             'package' {
                 $pkg = $first.Target
-                $disabled = (Invoke-Adb @('shell', 'pm', 'list', 'packages', '-d')).StdOut -split "`r?`n" |
-                    ForEach-Object { $_ -replace '^package:', '' }
-                $installed = (Invoke-Adb @('shell', 'pm', 'list', 'packages')).StdOut -split "`r?`n" |
-                    ForEach-Object { $_ -replace '^package:', '' }
-                if ($installed -notcontains $pkg) { Fail "$pkg no aparece instalado; no se puede habilitar."; continue }
-                if ($disabled -notcontains $pkg) { Write-Log "SALTO  $pkg ya está habilitado."; continue }
+                if ($deviceOnline) {
+                    $disabled = (Invoke-TvAdb -AdbArgs @('shell', 'pm', 'list', 'packages', '-d') -Serial $tvSerial -ThrowOnError).StdOut -split "`r?`n" |
+                        ForEach-Object { $_ -replace '^package:', '' }
+                    $installed = (Invoke-TvAdb -AdbArgs @('shell', 'pm', 'list', 'packages') -Serial $tvSerial -ThrowOnError).StdOut -split "`r?`n" |
+                        ForEach-Object { $_ -replace '^package:', '' }
+                    if ($installed -notcontains $pkg) { Fail "$pkg no aparece instalado; no se puede habilitar."; continue }
+                    if ($disabled -notcontains $pkg) { Write-Log "SALTO  $pkg ya está habilitado."; continue }
+                }
                 if ($PSCmdlet.ShouldProcess($pkg, 'pm enable --user 0')) {
-                    $r = Invoke-Adb @('shell', 'pm', 'enable', '--user', '0', $pkg)
-                    $still = (Invoke-Adb @('shell', 'pm', 'list', 'packages', '-d')).StdOut -split "`r?`n" |
+                    $r = Invoke-TvAdb -AdbArgs @('shell', 'pm', 'enable', '--user', '0', $pkg) -Serial $tvSerial -ThrowOnError
+                    $still = (Invoke-TvAdb -AdbArgs @('shell', 'pm', 'list', 'packages', '-d') -Serial $tvSerial -ThrowOnError).StdOut -split "`r?`n" |
                         ForEach-Object { $_ -replace '^package:', '' }
                     if ($still -contains $pkg) { Fail "$pkg sigue deshabilitado tras 'pm enable' ($($r.StdOut))." }
                     else { Write-Log "OK     $pkg habilitado ($($r.StdOut))" 'Green' }
@@ -113,16 +156,21 @@ foreach ($g in $groups) {
             'setting' {
                 $ns = $first.Namespace; $key = $first.Target
                 $original = $first.OriginalValue; $applied = $last.AppliedValue
-                $current = (Invoke-Adb @('shell', 'settings', 'get', $ns, $key)).StdOut
-                if ($current -eq $original) { Write-Log "SALTO  $ns/$key ya tiene su valor original ($original)."; continue }
-                if ($current -ne $applied -and -not $Force) {
-                    Write-Log "AVISO  $ns/$key vale '$current', no '$applied' (cambiado fuera de este procedimiento). No se toca; usa -Force para restaurar '$original'." 'Yellow'
-                    continue
+                if ($deviceOnline) {
+                    $current = (Invoke-TvAdb -AdbArgs @('shell', 'settings', 'get', $ns, $key) -Serial $tvSerial -ThrowOnError).StdOut
+                    if ($current -eq $original) { Write-Log "SALTO  $ns/$key ya tiene su valor original ($original)."; continue }
+                    if ($current -ne $applied -and -not $Force) {
+                        Write-Log "AVISO  $ns/$key vale '$current', no '$applied' (cambiado fuera de este procedimiento). No se toca; usa -Force para restaurar '$original'." 'Yellow'
+                        continue
+                    }
                 }
                 if ($PSCmdlet.ShouldProcess("$ns/$key", "restaurar '$original'")) {
-                    if ($original -eq 'null') { Invoke-Adb @('shell', 'settings', 'delete', $ns, $key) | Out-Null }
-                    else { Invoke-Adb @('shell', 'settings', 'put', $ns, $key, $original) | Out-Null }
-                    $now = (Invoke-Adb @('shell', 'settings', 'get', $ns, $key)).StdOut
+                    if ($original -eq 'null') {
+                        Invoke-TvAdb -AdbArgs @('shell', 'settings', 'delete', $ns, $key) -Serial $tvSerial -ThrowOnError | Out-Null
+                    } else {
+                        Invoke-TvAdb -AdbArgs @('shell', 'settings', 'put', $ns, $key, $original) -Serial $tvSerial -ThrowOnError | Out-Null
+                    }
+                    $now = (Invoke-TvAdb -AdbArgs @('shell', 'settings', 'get', $ns, $key) -Serial $tvSerial -ThrowOnError).StdOut
                     if ($now -ne $original) { Fail "$ns/$key vale '$now' tras restaurar (esperado '$original')." }
                     else { Write-Log "OK     $ns/$key restaurado a '$original'" 'Green' }
                 }
@@ -130,15 +178,17 @@ foreach ($g in $groups) {
             'home' {
                 # OriginalValue / AppliedValue = componente HOME (paquete/actividad).
                 $original = $first.OriginalValue; $applied = $last.AppliedValue
-                $current = ((Invoke-Adb @('shell', 'cmd', 'package', 'resolve-activity', '--brief', '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.HOME')).StdOut -split "`r?`n")[-1].Trim()
-                if ($current -eq $original) { Write-Log "SALTO  HOME ya es '$original'."; continue }
-                if ($current -ne $applied -and -not $Force) {
-                    Write-Log "AVISO  HOME es '$current', no '$applied' (cambiado fuera de este procedimiento). No se toca; usa -Force." 'Yellow'
-                    continue
+                if ($deviceOnline) {
+                    $current = ((Invoke-TvAdb -AdbArgs @('shell', 'cmd', 'package', 'resolve-activity', '--brief', '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.HOME') -Serial $tvSerial -ThrowOnError).StdOut -split "`r?`n")[-1].Trim()
+                    if ($current -eq $original) { Write-Log "SALTO  HOME ya es '$original'."; continue }
+                    if ($current -ne $applied -and -not $Force) {
+                        Write-Log "AVISO  HOME es '$current', no '$applied' (cambiado fuera de este procedimiento). No se toca; usa -Force." 'Yellow'
+                        continue
+                    }
                 }
                 if ($PSCmdlet.ShouldProcess('HOME', "set-home-activity $original")) {
-                    Invoke-Adb @('shell', 'cmd', 'package', 'set-home-activity', '--user', '0', $original) | Out-Null
-                    $now = ((Invoke-Adb @('shell', 'cmd', 'package', 'resolve-activity', '--brief', '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.HOME')).StdOut -split "`r?`n")[-1].Trim()
+                    Invoke-TvAdb -AdbArgs @('shell', 'cmd', 'package', 'set-home-activity', '--user', '0', $original) -Serial $tvSerial -ThrowOnError | Out-Null
+                    $now = ((Invoke-TvAdb -AdbArgs @('shell', 'cmd', 'package', 'resolve-activity', '--brief', '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.HOME') -Serial $tvSerial -ThrowOnError).StdOut -split "`r?`n")[-1].Trim()
                     if ($now -ne $original) { Fail "HOME es '$now' tras restaurar (esperado '$original')." }
                     else { Write-Log "OK     HOME restaurado a '$original'" 'Green' }
                 }
@@ -147,16 +197,18 @@ foreach ($g in $groups) {
                 # Namespace = operación (p. ej. RUN_ANY_IN_BACKGROUND); OriginalValue 'default' = sin valor propio.
                 $op = $first.Namespace; $pkg = $first.Target
                 $original = $first.OriginalValue; $applied = $last.AppliedValue
-                $raw = (Invoke-Adb @('shell', 'cmd', 'appops', 'get', $pkg, $op)).StdOut
-                $current = if ($raw -match "${op}:\s*(\w+)") { $matches[1] } else { 'default' }
-                if ($current -eq $original) { Write-Log "SALTO  appops $pkg $op ya vale '$original'."; continue }
-                if ($current -ne $applied -and -not $Force) {
-                    Write-Log "AVISO  appops $pkg $op vale '$current', no '$applied' (cambiado fuera de este procedimiento). No se toca; usa -Force." 'Yellow'
-                    continue
+                if ($deviceOnline) {
+                    $raw = (Invoke-TvAdb -AdbArgs @('shell', 'cmd', 'appops', 'get', $pkg, $op) -Serial $tvSerial -ThrowOnError).StdOut
+                    $current = if ($raw -match "${op}:\s*(\w+)") { $matches[1] } else { 'default' }
+                    if ($current -eq $original) { Write-Log "SALTO  appops $pkg $op ya vale '$original'."; continue }
+                    if ($current -ne $applied -and -not $Force) {
+                        Write-Log "AVISO  appops $pkg $op vale '$current', no '$applied' (cambiado fuera de este procedimiento). No se toca; usa -Force." 'Yellow'
+                        continue
+                    }
                 }
                 if ($PSCmdlet.ShouldProcess("$pkg $op", "appops set $original")) {
-                    Invoke-Adb @('shell', 'cmd', 'appops', 'set', $pkg, $op, $original) | Out-Null
-                    $raw = (Invoke-Adb @('shell', 'cmd', 'appops', 'get', $pkg, $op)).StdOut
+                    Invoke-TvAdb -AdbArgs @('shell', 'cmd', 'appops', 'set', $pkg, $op, $original) -Serial $tvSerial -ThrowOnError | Out-Null
+                    $raw = (Invoke-TvAdb -AdbArgs @('shell', 'cmd', 'appops', 'get', $pkg, $op) -Serial $tvSerial -ThrowOnError).StdOut
                     $now = if ($raw -match "${op}:\s*(\w+)") { $matches[1] } else { 'default' }
                     if ($now -ne $original) { Fail "appops $pkg $op vale '$now' tras restaurar (esperado '$original')." }
                     else { Write-Log "OK     appops $pkg $op restaurado a '$original'" 'Green' }
@@ -170,8 +222,13 @@ foreach ($g in $groups) {
 }
 
 if ($failures.Count -gt 0) {
-    Write-Log "=== Restauración terminada con $($failures.Count) error(es): ===" 'Red'
+    Write-Log "=== $(if ($isWhatIf) { 'Simulación' } else { 'Restauración' }) terminada con $($failures.Count) error(es): ===" 'Red'
     $failures | ForEach-Object { Write-Log "  - $_" 'Red' }
     exit 1
 }
-Write-Log '=== Restauración terminada sin errores. Reinicia el televisor si un cambio de launcher lo requiere. ===' 'Green'
+
+if ($isWhatIf) {
+    Write-Log '=== Simulación (-WhatIf) terminada sin errores. ===' 'Green'
+} else {
+    Write-Log '=== Restauración terminada sin errores. Reinicia el televisor si un cambio de launcher lo requiere. ===' 'Green'
+}

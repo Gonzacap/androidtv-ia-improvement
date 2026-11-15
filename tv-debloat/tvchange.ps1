@@ -5,70 +5,139 @@
   Uso (dot-source):  . .\tvchange.ps1
     Disable-TvPackage com.ejemplo.paquete -Reason 'motivo'
     Set-TvSetting global window_animation_scale 0.5 -Reason 'motivo'
-  Cada cambio se anota en changes.csv (lo lee restore.ps1), disabled.txt y DEBLOAT-LOG.md.
+    Set-TvAppOp com.spotify.tv.android RUN_ANY_IN_BACKGROUND ignore -Reason 'motivo'
+    Set-TvHome me.efesser.flauncher/.MainActivity -Reason 'motivo'
+
+  Cada cambio se anota en changes.csv (lo lee restore.ps1), disabled.txt y DEBLOAT-LOG.md
+  dentro de la carpeta de ejecución de la tanda activa.
   Solo usa 'pm disable-user --user 0' y 'settings put'. Nunca desinstala.
+
+  ADVERTENCIA DE CONCURRENCIA:
+  No ejecutes este script ni invoques sus funciones en paralelo desde múltiples terminales o procesos.
 #>
-$script:TvSerial = '{{YOUR_TV_IP}}:{{PUERTO_TV}}'
-$script:TvDir = $PSScriptRoot
-$script:Utf8 = New-Object System.Text.UTF8Encoding($false)
 
-function Invoke-TvAdb([string[]]$AdbArgs) {
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = 'adb'
-    $psi.Arguments = (@('-s', $script:TvSerial) + $AdbArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.StandardOutputEncoding = $script:Utf8
-    $psi.StandardErrorEncoding = $script:Utf8
-    $p = [Diagnostics.Process]::Start($psi)
-    $out = $p.StandardOutput.ReadToEndAsync()
-    $err = $p.StandardError.ReadToEndAsync()
-    $p.WaitForExit()
-    [pscustomobject]@{ ExitCode = $p.ExitCode; StdOut = $out.Result.Trim(); StdErr = $err.Result.Trim() }
+$commonPath = Join-Path $PSScriptRoot 'lib\common.ps1'
+if (-not (Test-Path $commonPath)) {
+    $commonPath = Join-Path (Get-Location) 'tv-debloat\lib\common.ps1'
+}
+. $commonPath
+
+function Initialize-TvChange {
+    [CmdletBinding()]
+    param(
+        [string]$ConfigPath = '',
+        [string]$RunDir = '',
+        [string]$Serial = ''
+    )
+    $script:TvConfig = Get-TvConfig -ConfigPath $ConfigPath -RunDir $RunDir
+    $script:TvRunDir = Get-RunDir -Config $script:TvConfig -RunDir $RunDir -ConfigPath $ConfigPath -CreateDirectory
+    $script:TvSerial = Get-TvSerial -Config $script:TvConfig -Serial $Serial
 }
 
-function Add-TvLedger($Kind, $Namespace, $Target, $Original, $Applied, $Command, $Revert, $Output, $Result, $Reason) {
-    $csv = Join-Path $script:TvDir 'changes.csv'
-    $ids = @(Import-Csv $csv | ForEach-Object { [int]$_.Id })
-    $id = if ($ids.Count) { ($ids | Measure-Object -Maximum).Maximum + 1 } else { 1 }
-    $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
-    $row = [pscustomobject]@{ Id = $id; Timestamp = $ts; Kind = $Kind; Namespace = $Namespace; Target = $Target
-        OriginalValue = $Original; AppliedValue = $Applied; Command = $Command; RevertCommand = $Revert; Status = 'applied' }
-    $line = ($row | ConvertTo-Csv -NoTypeInformation | Select-Object -Skip 1)
-    [IO.File]::AppendAllText($csv, $line + "`r`n", $script:Utf8)
-    $md = "| $id | $ts | ``$Target`` | ``$Command`` | $($Output -replace '\|','/' -replace "`r?`n",' ') | $Result | ``$Revert`` |"
-    [IO.File]::AppendAllText((Join-Path $script:TvDir 'DEBLOAT-LOG.md'), $md + "`r`n", $script:Utf8)
-    Write-Host "Registrado #$id $Target ($Reason): $Result"
+try {
+    Initialize-TvChange
+} catch {
+    # Inicialización diferida si config.psd1 aún no está configurado al dot-sourcer
 }
 
-function Get-TvDisabled { ((Invoke-TvAdb @('shell', 'pm', 'list', 'packages', '-d')).StdOut -split "`r?`n") -replace '^package:', '' }
+function Add-TvLedger($Kind, $Namespace, $Target, $Original, $Applied, $Command, $Revert, $Output, $Result, $Reason, $Status = 'applied') {
+    if (-not $script:TvRunDir) {
+        Initialize-TvChange
+    }
+
+    $csv = Join-Path $script:TvRunDir 'changes.csv'
+    $csvDir = Split-Path -Parent $csv
+    if ($csvDir -and -not (Test-Path $csvDir)) {
+        New-Item -ItemType Directory -Force $csvDir | Out-Null
+    }
+
+    # Bloqueo atómico de archivo para cálculo de Id y registro consistente
+    $lockFile = Join-Path $script:TvRunDir '.changes.lock'
+    $fs = [System.IO.File]::Open($lockFile, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    try {
+        $id = 1
+        if (Test-Path $csv) {
+            $existing = @(Import-Csv $csv)
+            $ids = @($existing | ForEach-Object { [int]$_.Id })
+            if ($ids.Count -gt 0) {
+                $id = ($ids | Measure-Object -Maximum).Maximum + 1
+            }
+        } else {
+            $header = '"Id","Timestamp","Kind","Namespace","Target","OriginalValue","AppliedValue","Command","RevertCommand","Status"'
+            Write-TvUtf8File -Path $csv -Content ($header + "`r`n") -NoBom
+        }
+
+        $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+        $row = [pscustomobject]@{
+            Id            = $id
+            Timestamp     = $ts
+            Kind          = $Kind
+            Namespace     = $Namespace
+            Target        = $Target
+            OriginalValue = $Original
+            AppliedValue  = $Applied
+            Command       = $Command
+            RevertCommand = $Revert
+            Status        = $Status
+        }
+        $line = ($row | ConvertTo-Csv -NoTypeInformation | Select-Object -Skip 1)
+        Write-TvUtf8File -Path $csv -Content ($line + "`r`n") -Append -NoBom
+
+        $logPath = Join-Path $script:TvRunDir 'DEBLOAT-LOG.md'
+        if (-not (Test-Path $logPath)) {
+            $logHeader = @(
+                "# Registro de optimización",
+                "",
+                "| # | Fecha y hora | Paquete / ajuste | Comando | Salida | Resultado | Reversión |",
+                "|---|--------------|------------------|---------|--------|-----------|-----------|"
+            ) -join "`r`n"
+            Write-TvUtf8File -Path $logPath -Content ($logHeader + "`r`n") -NoBom
+        }
+        $md = "| $id | $ts | ``$Target`` | ``$Command`` | $($Output -replace '\|','/' -replace "`r?`n",' ') | $Result | ``$Revert`` |"
+        Write-TvUtf8File -Path $logPath -Content ($md + "`r`n") -Append -NoBom
+        Write-Host "Registrado #$id $Target ($Reason): $Result"
+    } finally {
+        $fs.Close()
+        $fs.Dispose()
+        if (Test-Path $lockFile) { Remove-Item -Force $lockFile -ErrorAction SilentlyContinue }
+    }
+}
+
+function Get-TvDisabled {
+    ((Invoke-TvAdb -AdbArgs @('shell', 'pm', 'list', 'packages', '-d') -Serial $script:TvSerial).StdOut -split "`r?`n") -replace '^package:', ''
+}
 
 function Disable-TvPackage([Parameter(Mandatory)][string]$Package, [Parameter(Mandatory)][string]$Reason) {
-    $installed = ((Invoke-TvAdb @('shell', 'pm', 'list', 'packages')).StdOut -split "`r?`n") -replace '^package:', ''
+    if (-not $script:TvSerial) { Initialize-TvChange }
+    $installed = ((Invoke-TvAdb -AdbArgs @('shell', 'pm', 'list', 'packages') -Serial $script:TvSerial).StdOut -split "`r?`n") -replace '^package:', ''
     if ($installed -notcontains $Package) { throw "$Package no está instalado; no se toca." }
     if ((Get-TvDisabled) -contains $Package) { Write-Host "$Package ya estaba deshabilitado; no se registra."; return }
     $cmd = "pm disable-user --user 0 $Package"
-    $r = Invoke-TvAdb @('shell', 'pm', 'disable-user', '--user', '0', $Package)
+    $r = Invoke-TvAdb -AdbArgs @('shell', 'pm', 'disable-user', '--user', '0', $Package) -Serial $script:TvSerial
     $ok = ($r.ExitCode -eq 0) -and ((Get-TvDisabled) -contains $Package)
     $result = if ($ok) { 'OK (verificado en pm list packages -d)' } else { "FALLO (código $($r.ExitCode))" }
     Add-TvLedger 'package' '' $Package 'enabled' 'disabled-user' $cmd "pm enable --user 0 $Package" "$($r.StdOut) $($r.StdErr)".Trim() $result $Reason
-    if ($ok) { [IO.File]::AppendAllText((Join-Path $script:TvDir 'disabled.txt'), "$Package`r`n", $script:Utf8) }
-    else { throw "No se pudo deshabilitar $Package : $($r.StdOut) $($r.StdErr)" }
+    if ($ok) {
+        Write-TvUtf8File -Path (Join-Path $script:TvRunDir 'disabled.txt') -Content "$Package`r`n" -Append -NoBom
+    } else {
+        throw "No se pudo deshabilitar $Package : $($r.StdOut) $($r.StdErr)"
+    }
 }
 
 function Get-TvAppOp([string]$Package, [string]$Op) {
-    $raw = (Invoke-TvAdb @('shell', 'cmd', 'appops', 'get', $Package, $Op)).StdOut
+    if (-not $script:TvSerial) { Initialize-TvChange }
+    $raw = (Invoke-TvAdb -AdbArgs @('shell', 'cmd', 'appops', 'get', $Package, $Op) -Serial $script:TvSerial).StdOut
     if ($raw -match "${Op}:\s*(\w+)") { $matches[1] } else { 'default' }
 }
 
 function Set-TvAppOp([Parameter(Mandatory)][string]$Package, [Parameter(Mandatory)][string]$Op,
                      [Parameter(Mandatory)][ValidateSet('ignore', 'deny', 'allow', 'default')][string]$Mode,
                      [Parameter(Mandatory)][string]$Reason) {
+    if (-not $script:TvSerial) { Initialize-TvChange }
     $orig = Get-TvAppOp $Package $Op
     if ($orig -eq $Mode) { Write-Host "appops $Package $Op ya vale $Mode; no se registra."; return }
     $cmd = "cmd appops set $Package $Op $Mode"
-    $r = Invoke-TvAdb @('shell', 'cmd', 'appops', 'set', $Package, $Op, $Mode)
+    $r = Invoke-TvAdb -AdbArgs @('shell', 'cmd', 'appops', 'set', $Package, $Op, $Mode) -Serial $script:TvSerial
     $now = Get-TvAppOp $Package $Op
     $ok = ($r.ExitCode -eq 0) -and ($now -eq $Mode)
     $result = if ($ok) { "OK ($orig -> $now)" } else { "FALLO (código $($r.ExitCode), valor actual $now)" }
@@ -77,29 +146,33 @@ function Set-TvAppOp([Parameter(Mandatory)][string]$Package, [Parameter(Mandator
 }
 
 function Get-TvHome {
-    ((Invoke-TvAdb @('shell', 'cmd', 'package', 'resolve-activity', '--brief', '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.HOME')).StdOut -split "`r?`n")[-1].Trim()
+    if (-not $script:TvSerial) { Initialize-TvChange }
+    ((Invoke-TvAdb -AdbArgs @('shell', 'cmd', 'package', 'resolve-activity', '--brief', '-a', 'android.intent.action.MAIN', '-c', 'android.intent.category.HOME') -Serial $script:TvSerial).StdOut -split "`r?`n")[-1].Trim()
 }
 
 function Set-TvHome([Parameter(Mandatory)][string]$Component, [Parameter(Mandatory)][string]$Reason) {
+    if (-not $script:TvSerial) { Initialize-TvChange }
     $orig = Get-TvHome
     if ($orig -eq $Component) { Write-Host "HOME ya es $Component; no se registra."; return }
     $cmd = "cmd package set-home-activity --user 0 $Component"
-    $r = Invoke-TvAdb @('shell', 'cmd', 'package', 'set-home-activity', '--user', '0', $Component)
+    $r = Invoke-TvAdb -AdbArgs @('shell', 'cmd', 'package', 'set-home-activity', '--user', '0', $Component) -Serial $script:TvSerial
     $now = Get-TvHome
     $ok = ($r.ExitCode -eq 0) -and ($now -eq $Component)
     $result = if ($ok) { "OK ($orig -> $now)" } else { "FALLO (código $($r.ExitCode), HOME actual $now)" }
-    Add-TvLedger 'home' 'HOME' 'HOME' $orig $Component $cmd "cmd package set-home-activity --user 0 $orig" "$($r.StdOut) $($r.StdErr)".Trim() $result $Reason
+    $status = if ($orig -eq 'android/com.android.internal.app.ResolverActivity') { 'no-revert-needed' } else { 'applied' }
+    Add-TvLedger 'home' 'HOME' 'HOME' $orig $Component $cmd "cmd package set-home-activity --user 0 $orig" "$($r.StdOut) $($r.StdErr)".Trim() $result $Reason $status
     if (-not $ok) { throw "No se pudo fijar HOME: $($r.StdOut) $($r.StdErr)" }
 }
 
 function Set-TvSetting([Parameter(Mandatory)][ValidateSet('global', 'secure', 'system')][string]$Namespace,
                        [Parameter(Mandatory)][string]$Key, [Parameter(Mandatory)][string]$Value,
                        [Parameter(Mandatory)][string]$Reason) {
-    $orig = (Invoke-TvAdb @('shell', 'settings', 'get', $Namespace, $Key)).StdOut
+    if (-not $script:TvSerial) { Initialize-TvChange }
+    $orig = (Invoke-TvAdb -AdbArgs @('shell', 'settings', 'get', $Namespace, $Key) -Serial $script:TvSerial).StdOut
     if ($orig -eq $Value) { Write-Host "$Namespace/$Key ya vale $Value; no se registra."; return }
     $cmd = "settings put $Namespace $Key $Value"
-    $r = Invoke-TvAdb @('shell', 'settings', 'put', $Namespace, $Key, $Value)
-    $now = (Invoke-TvAdb @('shell', 'settings', 'get', $Namespace, $Key)).StdOut
+    $r = Invoke-TvAdb -AdbArgs @('shell', 'settings', 'put', $Namespace, $Key, $Value) -Serial $script:TvSerial
+    $now = (Invoke-TvAdb -AdbArgs @('shell', 'settings', 'get', $Namespace, $Key) -Serial $script:TvSerial).StdOut
     $ok = ($r.ExitCode -eq 0) -and ($now -eq $Value)
     $revert = if ($orig -eq 'null') { "settings delete $Namespace $Key" } else { "settings put $Namespace $Key $orig" }
     $result = if ($ok) { "OK ($orig -> $now)" } else { "FALLO (código $($r.ExitCode), valor actual $now)" }
