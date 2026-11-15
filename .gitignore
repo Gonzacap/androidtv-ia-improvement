@@ -1,5 +1,11 @@
-
-# temporary execution files
+# Execution data (contains TV identifiers, file paths, and Windows user information)
 after/
 before/
 screenshots/
+runs/
+config.psd1
+tv-debloat/changes.csv
+tv-debloat/disabled.txt
+tv-debloat/DEBLOAT-LOG.md
+tv-debloat/restore-log.txt
+tv-debloat/INFORME.md
