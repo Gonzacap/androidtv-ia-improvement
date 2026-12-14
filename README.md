@@ -10,7 +10,7 @@ Herramientas y metodología para auditar, limpiar y optimizar cualquier televiso
 - **Registro estricto e integral:** Cada cambio se guarda de inmediato con marca de tiempo, valor original, valor aplicado y comando de reversión en `changes.csv` y `DEBLOAT-LOG.md`.
 - **Reversión en un comando:** `restore.ps1` lee `changes.csv` y deshace los cambios en orden inverso, respetando modificaciones externas posteriores salvo uso de `-Force`.
 - **Aislamiento por ejecución:** Las medidas, registros y capturas de cada televisor quedan aislados en `runs/<alias>-<yyyyMMdd>/`, fuera del directorio de scripts y fuera del control de versiones (git).
-- **Protección de privacidad:** Los datos de auditoría (`before/`, `after/`) reciben automáticamente permisos NTFS restringidos únicamente al usuario actual y SYSTEM (`icacls`).
+- **Protección de privacidad:** Los datos de auditoría (`before/`, `after/`) y las capturas (`screenshots/`) reciben automáticamente permisos NTFS restringidos únicamente al usuario actual y SYSTEM (`icacls`).
 
 ---
 
@@ -32,7 +32,6 @@ androidtv-ia-improvement/
 ├── .gitignore                   # Ignora runs/, config.psd1, before/, after/, screenshots/
 ├── README.md                    # Esta guía
 ├── plan.md                      # Plan genérico por fases con placeholders {{...}}
-├── prompt.md                    # Prompt para asistentes de IA
 ├── config.example.psd1          # Plantilla de configuración inicial
 ├── tv-debloat/                  # Scripts ejecutables de automatización
 │   ├── lib/
@@ -57,7 +56,7 @@ androidtv-ia-improvement/
         ├── INFORME.md           # Informe de resultados y medidas
         ├── before/              # Auditoría previa (permisos restringidos)
         ├── after/               # Auditoría posterior (permisos restringidos)
-        └── screenshots/         # Capturas de pantalla tomadas durante verify.ps1
+        └── screenshots/         # Capturas de verify.ps1 (permisos restringidos)
 ```
 
 ---
@@ -90,7 +89,7 @@ androidtv-ia-improvement/
 
 ---
 
-## Propmpt
+## Prompt
 ```
 Lee `plan.md` completo y sigue sus instrucciones para optimizar mi {{MARCA_TV}} {{MODELO_TV}} mediante ADB por Wi-Fi.
 
@@ -118,6 +117,12 @@ Al terminar la auditoría, detente y espera mi aprobación antes de continuar.
          │
          └──> [audit.ps1 -Stage after] ──> [memsummary.ps1 / status.ps1] ──> [INFORME.md]
 ```
+
+### Carpeta de ejecución
+- `audit.ps1 -Stage before` **inicia** una ejecución nueva: `runs/<alias>-<fecha de hoy>/`.
+- El resto de los scripts, sin `-RunDir`, **continúa** la ejecución más reciente del `Alias` de `config.psd1`, aunque se usen otro día. Cada script muestra la carpeta que usa.
+- Para trabajar sobre otra ejecución, indica `-RunDir runs\<alias>-<yyyyMMdd>`.
+- `restore.ps1` y `status.ps1` terminan con error si no encuentran `changes.csv`.
 
 ### 1. Auditoría inicial (Fase A)
 Realiza una auditoría completa de solo lectura. No altera ningún parámetro en el televisor:
@@ -197,6 +202,7 @@ Para revertir los cambios registrados en `changes.csv`:
 ## Privacidad y seguridad de los datos
 
 - Las carpetas `before/` y `after/` contienen volcados de propiedades (`getprop`) y ajustes del sistema (`settings`) que incluyen datos confidenciales (direcciones MAC Bluetooth/Wi-Fi, número de serie, `android_id`, cuentas de correo sincronizadas).
-- `audit.ps1` aplica restricciones mediante `icacls` para que únicamente tu usuario de Windows y el usuario local `SYSTEM` tengan acceso de lectura y escritura.
+- Las capturas de `screenshots/` pueden mostrar contenido personal (perfiles, historial, recomendaciones).
+- `audit.ps1` y `verify.ps1` aplican restricciones mediante `icacls` para que únicamente tu usuario de Windows y el usuario local `SYSTEM` tengan acceso de lectura y escritura.
 - Las carpetas `runs/` y el archivo `config.psd1` están ignorados en `.gitignore`.
 - **Nunca subas a repositorios públicos ni compartas carpetas de auditoría sin anonimizar previamente.**
