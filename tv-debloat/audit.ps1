@@ -26,7 +26,9 @@ if (-not (Test-Path $commonPath)) {
 . $commonPath
 
 $config = Get-TvConfig -ConfigPath $ConfigPath -RunDir $RunDir
-$runDirResolved = Get-RunDir -Config $config -RunDir $RunDir -ConfigPath $ConfigPath -CreateDirectory
+# 'before' inicia una ejecución nueva (carpeta con la fecha de hoy); 'baseline' y 'after'
+# continúan la más reciente del mismo alias, aunque se ejecuten otro día.
+$runDirResolved = Get-RunDir -Config $config -RunDir $RunDir -ConfigPath $ConfigPath -CreateDirectory -New:($Stage -eq 'before')
 $tvSerial = Get-TvSerial -Config $config -Serial $Serial
 
 # 'baseline' = medida de referencia tras reiniciar, antes de los cambios (before\post-reboot).
@@ -108,12 +110,7 @@ Write-TvUtf8File -Path (Join-Path $outDir 'animation-scales.json') -Content ($an
 Write-Log ("Animaciones: " + (($anim.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join '; '))
 
 # Permisos: solo el usuario actual (y SYSTEM) puede leer la carpeta de auditoría.
-$me = "$env:USERDOMAIN\$env:USERNAME"
-# Primero la carpeta (sin herencia); luego los archivos heredan de ella. No usar /T con
-# (OI)(CI) en archivos: deja su lista de permisos vacía.
-& icacls $outDir /inheritance:r /grant:r "${me}:(OI)(CI)F" /grant:r "*S-1-5-18:(OI)(CI)F" /Q | Out-Null
-if ($LASTEXITCODE -eq 0) { & icacls (Join-Path $outDir '*') /reset /T /Q | Out-Null }
-if ($LASTEXITCODE -ne 0) { $errors++; Write-Log "AVISO  icacls devolvió $LASTEXITCODE al proteger $outDir" }
-else { Write-Log "Permisos de $outDir restringidos a $me y SYSTEM." }
+if (Protect-TvDir $outDir) { Write-Log "Permisos de $outDir restringidos a $env:USERDOMAIN\$env:USERNAME y SYSTEM." }
+else { $errors++; Write-Log "AVISO  icacls devolvió $LASTEXITCODE al proteger $outDir" }
 
 Write-Log "=== Auditoría '$Stage' terminada con $errors aviso(s). ==="

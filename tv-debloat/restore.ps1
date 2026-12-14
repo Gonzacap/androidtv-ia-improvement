@@ -25,7 +25,7 @@
   - no-revert-needed: cambio que no requiere reversión (p. ej. HOME cuando el valor anterior era el selector de actividades ResolverActivity).
 
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File .\restore.ps1 -WhatIf
+  powershell -ExecutionPolicy Bypass -File .\restore.ps1 -WhatIf   # ejecución más reciente del alias de config.psd1
   powershell -ExecutionPolicy Bypass -File .\restore.ps1 -RunDir runs\mi-tv-20261115 -WhatIf
   powershell -ExecutionPolicy Bypass -File .\restore.ps1 -RunDir runs\mi-tv-20261115
 #>
@@ -53,12 +53,16 @@ try {
     # Si no hay config.psd1, continuamos si se especificaron LedgerPath o RunDir directamente
 }
 
-$runDirResolved = if ($RunDir) {
-    if ([IO.Path]::IsPathRooted($RunDir)) { $RunDir } else { (Join-Path (Get-Location) $RunDir) }
-} elseif ($config) {
-    Get-RunDir -Config $config -ConfigPath $ConfigPath
-} else {
-    $PSScriptRoot
+$runDirResolved = ''
+if (-not $LedgerPath) {
+    try {
+        $runDirResolved = Get-RunDir -Config $config -RunDir $RunDir -ConfigPath $ConfigPath
+    } catch {
+        Write-Host "ERROR  $($_.Exception.Message)" -ForegroundColor Red
+        exit 1
+    }
+    # Sin config.psd1 en la raíz, usa la copia guardada en la carpeta de ejecución.
+    if (-not $config) { try { $config = Get-TvConfig -RunDir $runDirResolved } catch { } }
 }
 
 $ledger = if ($LedgerPath) {
@@ -76,7 +80,8 @@ function Write-Log([string]$Message, [string]$Color = 'Gray') {
     Write-Host $line -ForegroundColor $Color
 }
 
-if (-not (Test-Path $ledger)) { Write-Host "No existe $ledger. No hay cambios que revertir."; exit 0 }
+# Sin registro no se sabe qué revertir: es un error, no "nada que hacer".
+if (-not (Test-Path $ledger)) { Write-Host "ERROR  No existe $ledger. Indica la ejecución con -RunDir runs\<alias>-<yyyyMMdd> o -LedgerPath." -ForegroundColor Red; exit 1 }
 $rows = @(Import-Csv $ledger | Where-Object { $_.Status -eq 'applied' })
 if ($rows.Count -eq 0) { Write-Host 'changes.csv no tiene cambios activos. Nada que revertir.'; exit 0 }
 

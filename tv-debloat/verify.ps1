@@ -21,8 +21,11 @@ if (-not (Test-Path $commonPath)) {
 }
 . $commonPath
 
-$config = Get-TvConfig -ConfigPath $ConfigPath -RunDir $RunDir
+$config = $null
+try { $config = Get-TvConfig -ConfigPath $ConfigPath -RunDir $RunDir } catch { }
+# Sin -RunDir: ejecución más reciente del alias (no una carpeta nueva con la fecha de hoy).
 $runDirResolved = Get-RunDir -Config $config -RunDir $RunDir -ConfigPath $ConfigPath -CreateDirectory
+if (-not $config) { $config = Get-TvConfig -RunDir $runDirResolved }
 $tvSerial = Get-TvSerial -Config $config -Serial $Serial
 
 $userApps = if ($config.KeepApps) { $config.KeepApps } else { @() }
@@ -54,6 +57,8 @@ Check ($homeAct -eq $expectedHome) "Inicio abre '$homeAct' (inicio predeterminad
 
 $screenDir = Join-Path $runDirResolved 'screenshots'
 if (-not (Test-Path $screenDir)) { New-Item -ItemType Directory -Force $screenDir | Out-Null }
+# Las capturas pueden mostrar contenido personal: solo el usuario actual y SYSTEM.
+if (-not (Protect-TvDir $screenDir)) { Write-Host "AVISO  no se pudieron restringir los permisos de $screenDir" -ForegroundColor Yellow }
 $shot = Join-Path $screenDir "$Tag-inicio.png"
 
 Invoke-TvAdb -AdbArgs @('shell', 'screencap', '-p', '/sdcard/verify_tmp.png') -Serial $tvSerial | Out-Null

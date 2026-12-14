@@ -29,9 +29,18 @@ function Initialize-TvChange {
         [string]$RunDir = '',
         [string]$Serial = ''
     )
-    $script:TvConfig = Get-TvConfig -ConfigPath $ConfigPath -RunDir $RunDir
+    $script:TvConfig = $null
+    try { $script:TvConfig = Get-TvConfig -ConfigPath $ConfigPath -RunDir $RunDir } catch { }
+    # Sin -RunDir: ejecución más reciente del alias, para no repartir el registro entre días.
     $script:TvRunDir = Get-RunDir -Config $script:TvConfig -RunDir $RunDir -ConfigPath $ConfigPath -CreateDirectory
+    if (-not $script:TvConfig) { $script:TvConfig = Get-TvConfig -RunDir $script:TvRunDir }
     $script:TvSerial = Get-TvSerial -Config $script:TvConfig -Serial $Serial
+}
+
+# Estado del registro según el efecto real: si el valor no cambió respecto del original,
+# el cambio no tuvo efecto y restore.ps1 no debe intentar revertirlo.
+function Get-TvLedgerStatus([string]$Original, [string]$Now) {
+    if ($Now -eq $Original) { 'failed-no-effect' } else { 'applied' }
 }
 
 try {
@@ -114,12 +123,15 @@ function Disable-TvPackage([Parameter(Mandatory)][string]$Package, [Parameter(Ma
     if ((Get-TvDisabled) -contains $Package) { Write-Host "$Package ya estaba deshabilitado; no se registra."; return }
     $cmd = "pm disable-user --user 0 $Package"
     $r = Invoke-TvAdb -AdbArgs @('shell', 'pm', 'disable-user', '--user', '0', $Package) -Serial $script:TvSerial
-    $ok = ($r.ExitCode -eq 0) -and ((Get-TvDisabled) -contains $Package)
+    $isDisabled = (Get-TvDisabled) -contains $Package
+    $ok = ($r.ExitCode -eq 0) -and $isDisabled
     $result = if ($ok) { 'OK (verificado en pm list packages -d)' } else { "FALLO (código $($r.ExitCode))" }
-    Add-TvLedger 'package' '' $Package 'enabled' 'disabled-user' $cmd "pm enable --user 0 $Package" "$($r.StdOut) $($r.StdErr)".Trim() $result $Reason
-    if ($ok) {
+    $status = if ($isDisabled) { 'applied' } else { 'failed-no-effect' }
+    Add-TvLedger 'package' '' $Package 'enabled' 'disabled-user' $cmd "pm enable --user 0 $Package" "$($r.StdOut) $($r.StdErr)".Trim() $result $Reason $status
+    if ($isDisabled) {
         Write-TvUtf8File -Path (Join-Path $script:TvRunDir 'disabled.txt') -Content "$Package`r`n" -Append -NoBom
-    } else {
+    }
+    if (-not $ok) {
         throw "No se pudo deshabilitar $Package : $($r.StdOut) $($r.StdErr)"
     }
 }
@@ -141,7 +153,7 @@ function Set-TvAppOp([Parameter(Mandatory)][string]$Package, [Parameter(Mandator
     $now = Get-TvAppOp $Package $Op
     $ok = ($r.ExitCode -eq 0) -and ($now -eq $Mode)
     $result = if ($ok) { "OK ($orig -> $now)" } else { "FALLO (código $($r.ExitCode), valor actual $now)" }
-    Add-TvLedger 'appops' $Op $Package $orig $Mode $cmd "cmd appops set $Package $Op $orig" "$($r.StdOut) $($r.StdErr)".Trim() $result $Reason
+    Add-TvLedger 'appops' $Op $Package $orig $Mode $cmd "cmd appops set $Package $Op $orig" "$($r.StdOut) $($r.StdErr)".Trim() $result $Reason (Get-TvLedgerStatus $orig $now)
     if (-not $ok) { throw "No se pudo cambiar appops $Package $Op" }
 }
 
@@ -159,7 +171,11 @@ function Set-TvHome([Parameter(Mandatory)][string]$Component, [Parameter(Mandato
     $now = Get-TvHome
     $ok = ($r.ExitCode -eq 0) -and ($now -eq $Component)
     $result = if ($ok) { "OK ($orig -> $now)" } else { "FALLO (código $($r.ExitCode), HOME actual $now)" }
-    $status = if ($orig -eq 'android/com.android.internal.app.ResolverActivity') { 'no-revert-needed' } else { 'applied' }
+    # Sin efecto (p. ej. el launcher del fabricante tiene más prioridad) -> failed-no-effect.
+    # Si antes estaba el selector (ResolverActivity), no hay nada que restaurar.
+    $status = if ($now -eq $orig) { 'failed-no-effect' }
+              elseif ($orig -eq 'android/com.android.internal.app.ResolverActivity') { 'no-revert-needed' }
+              else { 'applied' }
     Add-TvLedger 'home' 'HOME' 'HOME' $orig $Component $cmd "cmd package set-home-activity --user 0 $orig" "$($r.StdOut) $($r.StdErr)".Trim() $result $Reason $status
     if (-not $ok) { throw "No se pudo fijar HOME: $($r.StdOut) $($r.StdErr)" }
 }
@@ -176,6 +192,6 @@ function Set-TvSetting([Parameter(Mandatory)][ValidateSet('global', 'secure', 's
     $ok = ($r.ExitCode -eq 0) -and ($now -eq $Value)
     $revert = if ($orig -eq 'null') { "settings delete $Namespace $Key" } else { "settings put $Namespace $Key $orig" }
     $result = if ($ok) { "OK ($orig -> $now)" } else { "FALLO (código $($r.ExitCode), valor actual $now)" }
-    Add-TvLedger 'setting' $Namespace $Key $orig $Value $cmd $revert "$($r.StdOut) $($r.StdErr)".Trim() $result $Reason
+    Add-TvLedger 'setting' $Namespace $Key $orig $Value $cmd $revert "$($r.StdOut) $($r.StdErr)".Trim() $result $Reason (Get-TvLedgerStatus $orig $now)
     if (-not $ok) { throw "No se pudo cambiar $Namespace/$Key" }
 }
