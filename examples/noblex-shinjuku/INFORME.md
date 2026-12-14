@@ -79,7 +79,6 @@ Qué hace el script:
 - **Bluetooth:** al vincular un dispositivo, el sistema reactivó el launcher original y el Asistente. Si vuelve a pasar, hay que deshabilitarlos de nuevo y volver a fijar el inicio.
 - **Spotify:** sigue arrancando al encender el televisor (14 MB). La restricción solo evita que siga activo después.
 - **Notificación "consola en serie habilitada":** es del firmware y Android dice que afecta al rendimiento. No se puede cambiar por ADB.
-- **Alerta de seguridad de Google** ("Code Blocks" con acceso a tu cuenta): revísala en tu cuenta de Google.
 - **No se tocaron:** Backdrop (es tu protector de pantalla), el personalizador de Skyworth, `com.mediatek.testpq`, el actualizador del mando y el calendario.
 - **Pendiente:** desinstalar el gestor de archivos y Downloader.
 - **Copia de seguridad:** `before/` y `after/` son una copia de la configuración consultable por ADB, no una copia completa del sistema. Contienen identificadores: no las compartas.
